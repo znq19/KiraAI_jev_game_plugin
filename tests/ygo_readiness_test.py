@@ -16,6 +16,7 @@ Requires the installed bridge from install_ygo_bridge.sh for the first part
 (/tmp/kira_install_test by default); that part skips if absent.
 """
 from __future__ import annotations
+import _bootstrap  # noqa: E402,F401
 
 import asyncio
 import os
@@ -33,8 +34,8 @@ kira_stubs.install()
 import mock_ygo_bridge as mock  # noqa: E402
 import requests  # noqa: E402
 
-from plugin.main import KiraGameAgentPlugin  # noqa: E402
-from plugin.tools import build_tools_for  # noqa: E402
+from jev_game_plugin.main import KiraGameAgentPlugin  # noqa: E402
+from jev_game_plugin.tools import build_tools_for  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -103,7 +104,7 @@ async def test_guidance_and_server_warning():
     tools = {t.name: t for t in build_tools_for("ygo_engine", plugin)}
     try:
         out = await tools["game_ygo"].execute(event, op="host", room="arena", deck="dragon.ydk")
-        check("host warns when no public server configured", "未指定公共服地址" in out, out[:260])
+        check("host defaults to public 233 server", "s1.ygo233.com:233" in out and "未指定公共服地址" not in out, out[:260])
         out = await tools["game_ygo"].execute(event, op="leave")
         out = await tools["game_ygo"].execute(event, op="host", room="arena2", deck="dragon.ydk",
                                               server="public.example:7911")

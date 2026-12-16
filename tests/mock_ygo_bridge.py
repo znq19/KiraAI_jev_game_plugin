@@ -17,6 +17,7 @@ instant local duel against the built-in AI (used by tests/ygo_demo.py).
 Run: python3 tests/mock_ygo_bridge.py  (listens on 127.0.0.1:5274)
 """
 from __future__ import annotations
+import _bootstrap  # noqa: E402,F401
 
 import json
 import random
@@ -107,8 +108,12 @@ class Seat:
             info = dict(CARDS.get(c["name"], {}))
             info["name"] = c["name"]
             info["position"] = c["position"]
+            if c.get("zone"):
+                info["zone"] = c["zone"]
             if c["position"] == "face-down":
                 info = {"name": "里侧卡", "position": "face-down", "hidden": True}
+                if c.get("zone"):
+                    info["zone"] = c["zone"]
             out.append(info)
         return out
 
@@ -118,8 +123,13 @@ class Seat:
             info = dict(CARDS.get(c["name"], {}))
             info["name"] = c["name"]
             info["position"] = c["position"]
+            if c.get("zone"):
+                info["zone"] = c["zone"]
             out.append(info)
         return out
+
+    def field_zone(self, zone: str) -> list[dict]:
+        return [c for c in self.own_field() if c.get("zone") == zone]
 
 
 class Room:
@@ -280,7 +290,8 @@ class Room:
             return self._resolve_response(idx, opt)
         if a in ("summon", "summon_def"):
             seat.hand.remove(opt["card"])
-            seat.field.append({"name": opt["card"], "position": "attack" if a == "summon" else "defense"})
+            seat.field.append({"name": opt["card"], "position": "attack" if a == "summon" else "defense",
+                               "zone": "monster"})
             seat.normal_summoned = True
             self.log.append(f"{seat.name} 召唤 {opt['card']}")
             if opt["card"] == "Mystic Tomato":
@@ -288,7 +299,9 @@ class Room:
             self._check_trap_hole(idx, opt["card"])
         elif a == "set":
             seat.hand.remove(opt["card"])
-            seat.field.append({"name": opt["card"], "position": "face-down"})
+            ctype = CARDS.get(opt["card"], {}).get("type", "monster")
+            seat.field.append({"name": opt["card"], "position": "face-down",
+                               "zone": "monster" if ctype == "monster" else "spell"})
             self.log.append(f"{seat.name} 盖放 1 张卡")
         elif a == "activate":
             self._activate(idx, opt)
@@ -345,7 +358,7 @@ class Room:
             if monsters:
                 best = max(monsters, key=lambda c: CARDS.get(c, {}).get("atk", 0))
                 seat.grave.remove(best)
-                seat.field.append({"name": best, "position": "attack"})
+                seat.field.append({"name": best, "position": "attack", "zone": "monster"})
                 self.log.append(f"死者苏生：特殊召唤 {best}")
         elif card == "Mystical Space Typhoon":
             target = next((c for c in opp.field if c["position"] == "face-down"), None)
@@ -464,11 +477,16 @@ class Room:
             "phase": self.phase,
             "is_my_turn": self.current == idx and self.pending_response is None,
             "is_duel_active": self.duel_active,
+            "has_duel": bool(self.started or self.duel_active or self.turn > 0),
             "opponent": opp.name if opp else "",
             "opponent_hand_count": len(opp.hand) if opp else 0,
             "hand": [dict(CARDS.get(c, {}), name=c) for c in seat.hand],
             "field_my": seat.own_field(),
             "field_op": opp.public_field() if opp else [],
+            "field_my_monster": seat.field_zone("monster"),
+            "field_my_spell": seat.field_zone("spell"),
+            "field_op_monster": (opp.field_zone("monster") if opp else []),
+            "field_op_spell": (opp.field_zone("spell") if opp else []),
             "grave_my": list(seat.grave),
             "grave_op": list(opp.grave) if opp else [],
             "banished_my": list(seat.banished),
@@ -595,6 +613,58 @@ class YgoBridgeHandler(BaseHTTPRequestHandler):
                                   "extra": len(d.get("extra", [])),
                                   "side": len(d.get("side", []))})
                 self._send(200, {"ok": True, "decks": decks})
+                return
+            if path == "/cards":
+                q = str(params.get("q", "")).strip()
+                is_exact = str(params.get("exact", "")).lower() in ("1", "true")
+                try:
+                    limit = max(1, min(30, int(params.get("limit", "10") or 10)))
+                except ValueError:
+                    limit = 10
+                cards = []
+                if q:
+                    for cid, cname in CARD_IDS.items():
+                        if q.isdigit():
+                            ok = str(cid).lstrip("0") == q.lstrip("0")
+                        else:
+                            ok = (cname == q if is_exact else q.lower() in cname.lower())
+                        if not ok:
+                            continue
+                        info = CARDS.get(cname, {})
+                        cards.append({
+                            "id": cid, "name": cname,
+                            "desc": info.get("effect_text", ""),
+                            "type": info.get("type", ""),
+                            "atk": info.get("atk", 0), "def": info.get("def", 0),
+                            "level": info.get("level", 0),
+                        })
+                    if not is_exact and not q.isdigit():
+                        cards.sort(key=lambda c: (0 if c["name"].lower() == q.lower() else 1, len(c["name"]), c["name"]))
+                self._send(200, {"ok": True, "cards": cards[:limit]})
+                return
+            if path == "/deck":
+                name = str(params.get("name", "") or "").strip()
+                if name and not name.endswith(".ydk"):
+                    name += ".ydk"
+                d = STATE.decks.get(name)
+                if not d:
+                    self._send(200, {"ok": False, "error": f"卡组不存在：{name}"})
+                    return
+                def group(zone):
+                    order, counts = [], {}
+                    for raw in d.get(zone, []):
+                        cid = str(raw)
+                        if cid not in counts:
+                            counts[cid] = 0
+                            order.append(cid)
+                        counts[cid] += 1
+                    return [{"id": cid, "name": CARD_IDS.get(cid, cid), "count": counts[cid]}
+                            for cid in order]
+                self._send(200, {"ok": True, "name": name,
+                                 "main": group("main"), "extra": group("extra"), "side": group("side"),
+                                 "main_count": len(d.get("main", [])),
+                                 "extra_count": len(d.get("extra", [])),
+                                 "side_count": len(d.get("side", []))})
                 return
             if path == "/rooms":
                 rooms = [{"name": r.name, "mode": r.mode, "players": [s.name for s in r.seats],
